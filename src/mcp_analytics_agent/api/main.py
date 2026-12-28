@@ -72,23 +72,28 @@ async def health() -> dict:
         "total_rows": sum(table_counts.values()),
     }
 
+def _unwrap_exception(exc: BaseException) -> BaseException:
+    while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
+        exc = exc.exceptions[0]
+    return exc
 
 @app.post("/analyze", response_model=AgentRunResponse)
 async def analyze(payload: AnalyzeRequest) -> AgentRunResponse:
     agent: AnalyticsAgent = app.state.agent
     try:
         return await agent.run(question=payload.question, max_steps=payload.max_steps)
-    except APIStatusError as exc:
-        logger.error("Upstream LLM HTTP %s: %s", exc.status_code, exc.message)
-        raise HTTPException(
-            status_code=502,
-            detail=f"LLM HTTP {exc.status_code}: {exc.message}",
-        ) from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception("Agent run failed")
-        raise HTTPException(status_code=500, detail=f"Agent error: {exc}") from exc
+    except BaseException as exc:
+        root = _unwrap_exception(exc)
+        if isinstance(root, APIStatusError):
+            detail = f"LLM HTTP {root.status_code}: {root.body or root.message}"
+            logger.error(detail)
+            raise HTTPException(status_code=502, detail=detail) from root
+        if isinstance(root, FileNotFoundError):
+            raise HTTPException(status_code=500, detail=str(root)) from root
+        if isinstance(root, Exception):
+            logger.exception("Agent run failed", exc_info=root)
+            raise HTTPException(status_code=500, detail=f"Agent error: {root}") from root
+        raise
 
 
 @app.get("/benchmarks")

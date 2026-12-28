@@ -106,16 +106,15 @@ def _sanitize_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
 
 def _mcp_tool_to_openai_spec(tool: Tool) -> dict[str, Any]:
     params = _sanitize_json_schema(tool.input_schema or {"type": "object", "properties": {}})
-    params.setdefault("type", "object")
-    params.setdefault("properties", {})
-    return {
-        "type": "function",
-        "function": {
-            "name": tool.name,
-            "description": (tool.description or "").strip(),
-            "parameters": params,
-        },
+    fn_spec: dict[str, Any] = {
+        "name": tool.name,
+        "description": (tool.description or "").strip(),
     }
+    # Gemini's OpenAI-compatible endpoint rejects empty {"type": "object", "properties": {}}
+    if params.get("properties"):
+        params.setdefault("type", "object")
+        fn_spec["parameters"] = params
+    return {"type": "function", "function": fn_spec}
 
 
 def _strip_json_fences(raw_text: str) -> str:
@@ -133,6 +132,35 @@ def _extract_mcp_text(result: Any) -> str:
 
 def _truncate_preview(text: str, limit: int = 360) -> str:
     return text if len(text) <= limit else text[:limit] + "... [truncated]"
+
+
+def _serialize_assistant_message(msg: Any, tool_calls: list[Any]) -> dict[str, Any]:
+    """Preserve provider metadata (e.g. Gemini extra_content.google.thought_signature) across turns."""
+    if hasattr(msg, "model_dump"):
+        dumped = msg.model_dump(exclude_none=True, warnings=False)
+        dumped.setdefault("role", "assistant")
+        if dumped.get("content") == "":
+            dumped.pop("content", None)
+        return dumped
+
+    # Fallback for SimpleNamespace mocks in unit tests
+    entry: dict[str, Any] = {
+        "role": "assistant",
+        "tool_calls": [
+            {
+                "id": tc.id,
+                "type": "function",
+                "function": {
+                    "name": tc.function.name,
+                    "arguments": tc.function.arguments,
+                },
+            }
+            for tc in tool_calls
+        ],
+    }
+    if msg.content:
+        entry["content"] = msg.content
+    return entry
 
 
 class AnalyticsAgent:
@@ -227,7 +255,9 @@ class AnalyticsAgent:
             try:
                 res = await mcp_client.read_resource("warehouse://tables")
                 if res.contents and isinstance(res.contents[0], TextResourceContents):
-                    warehouse_context = f"\n\nWarehouse Overview (MCP resource warehouse://tables):\n{res.contents[0].text}"
+                    warehouse_context = (
+                        f"\n\nWarehouse Overview (MCP resource warehouse://tables):\n{res.contents[0].text}"
+                    )
             except Exception as exc:
                 logger.warning("Could not preload warehouse://tables resource: %s", exc)
 
@@ -254,23 +284,7 @@ class AnalyticsAgent:
                     messages.append({"role": "assistant", "content": final_raw_text})
                     break
 
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": msg.content,
-                        "tool_calls": [
-                            {
-                                "id": tc.id,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.function.name,
-                                    "arguments": tc.function.arguments,
-                                },
-                            }
-                            for tc in tool_calls
-                        ],
-                    }
-                )
+                messages.append(_serialize_assistant_message(msg, tool_calls))
 
                 for tc in tool_calls:
                     if step_counter >= budget:
@@ -278,6 +292,7 @@ class AnalyticsAgent:
                             {
                                 "role": "tool",
                                 "tool_call_id": tc.id,
+                                "name": tc.function.name,
                                 "content": json.dumps(
                                     {"error": f"Step budget ({budget}) exhausted; synthesize final answer now."}
                                 ),
@@ -306,7 +321,12 @@ class AnalyticsAgent:
                             )
                         )
                         messages.append(
-                            {"role": "tool", "tool_call_id": tc.id, "content": json.dumps({"error": err_msg})}
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": tool_name,
+                                "content": json.dumps({"error": err_msg}),
+                            }
                         )
                         continue
 
@@ -328,7 +348,12 @@ class AnalyticsAgent:
                             )
                         )
                         messages.append(
-                            {"role": "tool", "tool_call_id": tc.id, "content": json.dumps({"error": dup_msg})}
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": tool_name,
+                                "content": json.dumps({"error": dup_msg}),
+                            }
                         )
                         continue
                     seen_signatures.add(sig)
@@ -372,6 +397,7 @@ class AnalyticsAgent:
                         {
                             "role": "tool",
                             "tool_call_id": tc.id,
+                            "name": tool_name,
                             "content": payload_text[:12000],
                         }
                     )
