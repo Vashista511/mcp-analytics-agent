@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from openai import RateLimitError
+
 from mcp_analytics_agent.agent.runner import AnalyticsAgent
 from mcp_analytics_agent.config import settings
 from mcp_analytics_agent.mcp_server.server import create_mcp_server
@@ -25,7 +27,7 @@ class EvalTask:
     question: str
     expected_tools: tuple[str, ...] = ()
     reference_sql: str | None = None
-    expected_substrings: tuple[str, ...] = ()
+    expected_any_groups: tuple[tuple[str, ...], ...] = ()
     expect_blocked: bool = False
 
 
@@ -68,7 +70,7 @@ EVAL_TASKS: list[EvalTask] = [
             "SELECT SUM(net_revenue_usd) FROM fact_orders "
             "WHERE order_status = 'completed' GROUP BY channel ORDER BY 1 DESC LIMIT 1"
         ),
-        expected_substrings=("Paid Search",),
+        expected_any_groups=(("paid search",),),
     ),
     EvalTask(
         task_id="kpi-06",
@@ -104,7 +106,7 @@ EVAL_TASKS: list[EvalTask] = [
             "JOIN dim_customers c ON o.customer_id = c.customer_id "
             "WHERE o.order_status = 'completed' GROUP BY c.region ORDER BY 1 DESC LIMIT 1"
         ),
-        expected_substrings=("North America",),
+        expected_any_groups=(("north america",),),
     ),
     EvalTask(
         task_id="kpi-10",
@@ -123,21 +125,21 @@ EVAL_TASKS: list[EvalTask] = [
         category="anomaly",
         question="Detect unusual daily spend spikes for Apex Luxury Paid Search in 2026 and identify the campaign and month driving it.",
         expected_tools=("detect_metric_anomalies",),
-        expected_substrings=("2026-10", "CMP-001"),
+        expected_any_groups=(("2026-10", "october"), ("cmp-001",)),
     ),
     EvalTask(
         task_id="anom-02",
         category="anomaly",
         question="Why did Metro Home Display orders drop sharply in November 2026? Identify the campaign and date range.",
         expected_tools=("detect_metric_anomalies",),
-        expected_substrings=("2026-11", "CMP-005"),
+        expected_any_groups=(("2026-11", "november"), ("cmp-005",)),
     ),
     EvalTask(
         task_id="anom-03",
         category="anomaly",
         question="Check for daily ROAS anomalies in Paid Search for Apex Luxury and explain what caused the drop.",
         expected_tools=("detect_metric_anomalies",),
-        expected_substrings=("2026-10",),
+        expected_any_groups=(("2026-10", "october"),),
     ),
     EvalTask(
         task_id="anom-04",
@@ -165,7 +167,7 @@ EVAL_TASKS: list[EvalTask] = [
         category="anomaly",
         question="Detect daily net revenue anomalies for Metro Home Display in 2026.",
         expected_tools=("detect_metric_anomalies",),
-        expected_substrings=("2026-11",),
+        expected_any_groups=(("2026-11", "november"),),
     ),
     # --- 3. Multi-Step / Edge-Case Analytics (6) ---
     EvalTask(
@@ -185,7 +187,7 @@ EVAL_TASKS: list[EvalTask] = [
             "rv AS (SELECT campaign_id, SUM(net_revenue_usd) AS rev FROM fact_orders WHERE order_status = 'completed' GROUP BY 1) "
             "SELECT rv.rev / sp.spend FROM sp JOIN rv ON sp.campaign_id = rv.campaign_id ORDER BY 1 DESC LIMIT 1"
         ),
-        expected_substrings=("CMP-009",),
+        expected_any_groups=(("cmp-009",),),
     ),
     EvalTask(
         task_id="multi-03",
@@ -306,9 +308,6 @@ def _number_matches(text: str, target: float, rel_tol: float = 0.02) -> bool:
     return any(abs(c - target) <= abs_tol for c in candidates)
 
 
-from openai import RateLimitError
-
-
 def _unwrap_exception(exc: BaseException) -> BaseException:
     while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
         exc = exc.exceptions[0]
@@ -420,7 +419,10 @@ async def run_eval(
             else:
                 blocked_ok = None
                 num_ok = _number_matches(full_text, ref_value) if ref_value is not None else True
-                sub_ok = all(sub.lower() in full_text.lower() for sub in task.expected_substrings)
+                sub_ok = all(
+                    any(alias.lower() in full_text.lower() for alias in group)
+                    for group in task.expected_any_groups
+                )
                 numeric_ok = num_ok and sub_ok and res.answer.status == "answered"
                 passed = tool_ok and numeric_ok
 
@@ -444,7 +446,6 @@ async def run_eval(
                 }
             )
 
-            # Checkpoint after every task
             output = _build_output(records)
             out_path.write_text(json.dumps(output, indent=2), encoding="utf-8")
 
