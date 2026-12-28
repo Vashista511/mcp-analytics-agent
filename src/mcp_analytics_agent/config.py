@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 25.0
 
     duckdb_path: Path = Path("data/analytics.duckdb")
+    mcp_server_url: str | None = None
     max_sql_rows: int = 100
     sql_timeout_seconds: float = 5.0
     max_agent_steps: int = 8

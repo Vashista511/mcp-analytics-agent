@@ -58,10 +58,16 @@ class AgentAnswer(BaseModel):
     caveats: list[str] = Field(default_factory=list)
 
 
+class AnalyzeRequest(BaseModel):
+    question: str = Field(..., min_length=3, max_length=1000)
+    max_steps: int = Field(default=8, ge=1, le=12)
+
+
 class AgentRunResponse(BaseModel):
     question: str
     answer: AgentAnswer
     steps: list[ToolTraceStep]
+    sql_results: list[SQLQueryResult] = Field(default_factory=list)
     total_steps: int
     total_latency_ms: float
     input_tokens: int
