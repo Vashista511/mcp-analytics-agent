@@ -34,18 +34,28 @@ def create_mcp_server(warehouse: DuckDBWarehouse | None = None) -> MCPServer:
 
     @server.resource("warehouse://tables")
     def tables_overview() -> str:
-        """Overview of all warehouse tables, row counts, and core metric definitions."""
-        overview = {
-            "tables": [
+        """Overview of all warehouse tables, schemas, row counts, and core metric rules."""
+        tables = []
+        for name in wh.list_tables():
+            schema = wh.describe_table(name, sample_limit=0)
+            tables.append(
                 {
                     "table_name": name,
-                    "row_count": wh.describe_table(name, sample_limit=0).row_count,
+                    "row_count": schema.row_count,
+                    "columns": [f"{c.name} ({c.data_type})" for c in schema.columns],
                 }
-                for name in wh.list_tables()
-            ],
+            )
+
+        overview = {
+            "tables": tables,
             "business_rules": {
                 "completed_revenue": "Filter fact_orders.order_status = 'completed' for net revenue, orders, AOV, and ROAS.",
                 "roas_formula": "SUM(completed net_revenue_usd) / SUM(fact_marketing_spend.spend_usd).",
+                "anti_fanout_join": (
+                    "CRITICAL: NEVER join fact_orders directly to fact_marketing_spend (different grains cause "
+                    "many-to-many row multiplication). Always pre-aggregate fact_orders and fact_marketing_spend "
+                    "in separate CTEs at the required grain (e.g., campaign_id or date) BEFORE joining them."
+                ),
                 "date_coverage": "2026-01-01 through 2026-12-15 across Apex Luxury, Metro Home, and Urban Style.",
             },
         }
